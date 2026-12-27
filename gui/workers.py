@@ -2,14 +2,34 @@
 """
 Disenchanted background worker threads (QThread) for AI calls.
 
-AIWorkerThread   — main chat: plain chat / vision / tool-calling loop
-SimpleTaskThread — one-shot generate() calls (titles, compression, memory)
+AIWorkerThread      — main chat: plain chat / vision / tool-calling loop
+SimpleTaskThread    — one-shot generate() calls (titles, compression, memory)
+ContextLengthThread — asks the server how large the model's context window is
 """
-from typing import Optional, List, Dict
+import inspect
+from typing import Optional, List, Dict, Any
 
 from PyQt5.QtCore import QThread, pyqtSignal
 
 from modulle.tools import ToolRegistry
+
+
+def supported_options(method, options: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """Keep only the options ``method`` actually accepts.
+
+    Ollama-only knobs (num_ctx, keep_alive, think, ...) live on the Ollama
+    processors/clients; other providers would raise TypeError, and
+    ``chat_with_tools`` does not take them at all.
+    """
+    if not options:
+        return {}
+    try:
+        params = inspect.signature(method).parameters
+    except (TypeError, ValueError):
+        return {}
+    if any(p.kind is p.VAR_KEYWORD for p in params.values()):
+        return dict(options)
+    return {k: v for k, v in options.items() if k in params}
 
 
 class AIWorkerThread(QThread):
@@ -21,7 +41,8 @@ class AIWorkerThread(QThread):
     def __init__(self, processor, messages: List[Dict], temperature: Optional[float],
                  image_data: Optional[str] = None, use_vision: bool = False,
                  client=None, model: Optional[str] = None, provider: Optional[str] = None,
-                 tool_registry: Optional[ToolRegistry] = None, web_search_enabled: bool = False):
+                 tool_registry: Optional[ToolRegistry] = None, web_search_enabled: bool = False,
+                 options: Optional[Dict[str, Any]] = None):
         super().__init__()
         self.processor = processor
         self.messages = messages
@@ -33,6 +54,7 @@ class AIWorkerThread(QThread):
         self.provider = provider
         self.tool_registry = tool_registry
         self.web_search_enabled = web_search_enabled
+        self.options = options or {}
 
     def run(self):
         try:
@@ -45,10 +67,12 @@ class AIWorkerThread(QThread):
             if self.use_vision and self.image_data and hasattr(self.processor, 'analyze_image'):
                 # Get the last user message as the prompt
                 prompt = self.messages[-1]['content'] if self.messages else "Analyze this image"
+                call = supported_options(self.processor.analyze_image, self.options)
+                call.update(kwargs)
                 response = self.processor.analyze_image(
                     image_data=self.image_data,
                     prompt=prompt,
-                    **kwargs
+                    **call
                 )
                 if response:
                     self.finished.emit(response)
@@ -65,10 +89,9 @@ class AIWorkerThread(QThread):
 
             # Standard chat without tools
             else:
-                response = self.processor.chat(
-                    messages=self.messages,
-                    **kwargs
-                )
+                call = supported_options(self.processor.chat, self.options)
+                call.update(kwargs)
+                response = self.processor.chat(messages=self.messages, **call)
                 if response:
                     self.finished.emit(response)
                 else:
@@ -81,6 +104,9 @@ class AIWorkerThread(QThread):
         """Handle tool calling workflow with web search"""
         MAX_ITERATIONS = 10
         messages = self.messages.copy()
+        # Tool-calling clients accept only temperature today; options are filtered
+        kwargs = {**kwargs, **supported_options(self.client.chat_with_tools,
+                                                self.options)}
 
         # Get tool format method based on provider
         tool_format_map = {
@@ -179,20 +205,49 @@ class SimpleTaskThread(QThread):
     error = pyqtSignal(str, str)      # (task_name, error)
 
     def __init__(self, task_name: str, processor, prompt: str,
-                 temperature: Optional[float] = 0.3):
+                 temperature: Optional[float] = 0.3,
+                 options: Optional[Dict[str, Any]] = None):
         super().__init__()
         self.task_name = task_name
         self.processor = processor
         self.prompt = prompt
         self.temperature = temperature
+        self.options = options or {}
 
     def run(self):
         try:
+            call = supported_options(self.processor.generate, self.options)
             result = self.processor.generate(
-                prompt=self.prompt, temperature=self.temperature)
+                prompt=self.prompt, temperature=self.temperature, **call)
             if result:
                 self.finished.emit(self.task_name, result)
             else:
                 self.error.emit(self.task_name, "Empty response")
         except Exception as e:
             self.error.emit(self.task_name, str(e))
+
+
+class ContextLengthThread(QThread):
+    """Ask the server how many tokens a model can actually see.
+
+    Ollama's ``/api/show`` reports the checkpoint's context length; the client
+    caches it for five minutes. Emits ``None`` when the provider has no such
+    API or the server is unreachable, so callers just keep their fallback.
+    """
+
+    resolved = pyqtSignal(str, object)   # (model, tokens or None)
+
+    def __init__(self, client, model: str, parent=None):
+        super().__init__(parent)
+        self.client = client
+        self.model = model
+
+    def run(self):
+        tokens = None
+        try:
+            getter = getattr(self.client, 'context_length', None)
+            if callable(getter) and self.model:
+                tokens = getter(self.model)
+        except Exception:
+            tokens = None
+        self.resolved.emit(self.model, tokens)

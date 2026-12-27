@@ -4,6 +4,20 @@
 CHANGELOG = """Disenchanted — Changelog
 ========================
 
+20261227.1
+----------
+- Context window detection (Settings → Tasks): the GUI asks Ollama for the
+  model's real window (/api/show) and uses it for the context meter, the
+  compression trigger and num_ctx. A 🔎 Detect button fills the field;
+  "Detect from the server" unchecks to make the typed value authoritative.
+  Auto-detected windows are capped at compression.max_auto_tokens (32k) so a
+  huge window does not allocate a huge KV cache.
+- Ollama options (Settings → Parameters): keep_alive and think (on / off /
+  model default) are now sent with chat, vision, title and compression calls.
+  Options are filtered per provider, so other providers ignore them.
+- Bundled ModuLLe updated to 20261227.2 (context discovery + message
+  budgeting, per-call Ollama options, unload_model, chat() fix).
+
 20261103.1
 ----------
 - Read-aloud (text-to-speech): click 🔊 on any assistant message to hear it,

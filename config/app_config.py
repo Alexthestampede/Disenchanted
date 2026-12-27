@@ -106,6 +106,12 @@ class AppConfig:
             'system_prompt': '',        # Empty = no system prompt
             'screenshot_prompt': 'Analyze this screenshot',
 
+            # -- Ollama request options (None/'' = server default) --
+            'ollama': {
+                'keep_alive': None,   # e.g. '30m' keeps the model warm between calls
+                'think': None,        # None = model default, False = hide reasoning
+            },
+
             # -- task-specific model routing (main model = top-level keys) --
             'tasks': {
                 # each: {provider, model, api_key, base_url} or {} = main
@@ -117,7 +123,9 @@ class AppConfig:
             # -- context compression --
             'compression': {
                 'enabled': True,
-                'context_tokens': 8192,     # model's context window
+                'context_tokens': 8192,     # window to plan for / request (manual)
+                'auto_context': True,       # ask Ollama for the real window (/api/show)
+                'max_auto_tokens': 32768,   # ceiling for auto-detected windows (memory)
                 'threshold_pct': 70,        # compress at >= this % of window
                 'keep_recent': 6,           # recent turns kept verbatim
                 'prompt': None,             # None = built-in default prompt

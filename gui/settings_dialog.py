@@ -14,6 +14,7 @@ from PyQt5.QtCore import Qt, QThread, pyqtSignal
 from modulle import create_ai_client
 from gui.system_prompts import SystemPromptStore
 from gui.speech import SpeechManager, VoiceListWorker, create_processor
+from gui.workers import ContextLengthThread
 
 
 class ModelFetcherThread(QThread):
@@ -261,6 +262,29 @@ class SettingsDialog(QDialog):
         screenshot_group.setLayout(screenshot_layout)
         params_layout.addWidget(screenshot_group)
 
+        # Ollama request options
+        ollama_group = QGroupBox("Ollama Options")
+        ollama_form = QFormLayout()
+        self.keep_alive_input = QLineEdit()
+        self.keep_alive_input.setPlaceholderText("empty = server default (e.g. 30m)")
+        self.keep_alive_input.setToolTip(
+            "How long Ollama keeps the model in memory between calls")
+        ollama_form.addRow("Keep alive:", self.keep_alive_input)
+
+        self.think_combo = QComboBox()
+        self.think_combo.addItem("Model default", None)
+        self.think_combo.addItem("Off (no reasoning trace)", False)
+        self.think_combo.addItem("On (show reasoning)", True)
+        self.think_combo.setToolTip(
+            "Disabling 'think' speeds up thinking models (Qwen3, DeepSeek, ...)")
+        ollama_form.addRow("Thinking:", self.think_combo)
+
+        ollama_note = QLabel("Ollama-only; ignored by other providers.")
+        ollama_note.setStyleSheet("color: #888; font-size: 9pt; font-style: italic;")
+        ollama_form.addRow("", ollama_note)
+        ollama_group.setLayout(ollama_form)
+        params_layout.addWidget(ollama_group)
+
         params_layout.addStretch()
         self.tabs.addTab(params_tab, "Parameters")
 
@@ -293,9 +317,29 @@ class SettingsDialog(QDialog):
         # context window size for the main model (used by compression)
         ctx_group = QGroupBox("Main Model Context Window")
         ctx_form = QFormLayout()
+        self.auto_context = QCheckBox("Detect from the server (Ollama)")
+        self.auto_context.setToolTip(
+            "Ask /api/show for the model's real window and use it — capped by "
+            "compression.max_auto_tokens (32k by default) so a huge window "
+            "doesn't allocate a huge KV cache. The value is sent as num_ctx.")
+        ctx_form.addRow(self.auto_context)
+
+        ctx_row = QHBoxLayout()
         self.context_tokens_input = QLineEdit()
-        self.context_tokens_input.setPlaceholderText("e.g. 8192, 32768, 131072")
-        ctx_form.addRow("Context tokens:", self.context_tokens_input)
+        self.context_tokens_input.setPlaceholderText(
+            "fallback / manual value, e.g. 8192, 32768, 131072")
+        ctx_row.addWidget(self.context_tokens_input, stretch=1)
+        self.detect_ctx_btn = QPushButton("🔎 Detect")
+        self.detect_ctx_btn.setToolTip("Query the server for the selected model")
+        self.detect_ctx_btn.clicked.connect(self.detect_context_window)
+        ctx_row.addWidget(self.detect_ctx_btn)
+        ctx_form.addRow("Context tokens:", ctx_row)
+
+        self.ctx_status_label = QLabel("")
+        self.ctx_status_label.setWordWrap(True)
+        self.ctx_status_label.setStyleSheet("color: #888; font-size: 9pt; font-style: italic;")
+        ctx_form.addRow("", self.ctx_status_label)
+
         ctx_group.setLayout(ctx_form)
         tasks_layout.addWidget(ctx_group)
         tasks_layout.addStretch()
@@ -726,8 +770,16 @@ class SettingsDialog(QDialog):
                 inp.setCurrentText(cfg['model'])
             else:
                 inp.setCurrentText('')
+        comp = self.current_settings.get('compression', {})
         self.context_tokens_input.setText(
-            str(self.current_settings.get('compression', {}).get('context_tokens', 8192) or ''))
+            str(comp.get('context_tokens', 8192) or ''))
+        self.auto_context.setChecked(comp.get('auto_context', True))
+
+        # Ollama options
+        ollama = self.current_settings.get('ollama', {})
+        self.keep_alive_input.setText(ollama.get('keep_alive') or '')
+        think_idx = self.think_combo.findData(ollama.get('think'))
+        self.think_combo.setCurrentIndex(max(0, think_idx))
 
         # Compression tab
         comp = self.current_settings.get('compression', {})
@@ -1020,9 +1072,16 @@ class SettingsDialog(QDialog):
             settings['compression'] = {
                 'enabled': self.compression_enable.isChecked(),
                 'context_tokens': ctx_tokens,
+                'auto_context': self.auto_context.isChecked(),
                 'threshold_pct': self.threshold_spin.value(),
                 'keep_recent': self.keep_recent_spin.value(),
                 'prompt': self.compression_prompt_input.toPlainText().strip() or None,
+            }
+
+            # Ollama request options
+            settings['ollama'] = {
+                'keep_alive': self.keep_alive_input.text().strip() or None,
+                'think': self.think_combo.currentData(),
             }
 
             # SearXNG
@@ -1096,8 +1155,55 @@ class SettingsDialog(QDialog):
         from modulle.context import DEFAULT_COMPRESSION_PROMPT
         self.compression_prompt_input.setPlainText(DEFAULT_COMPRESSION_PROMPT)
 
-    # ------------------------------------------------------------- speech tab --
-    def _speech_processor(self):
+    # -------------------------------------------------------- context window --
+    def detect_context_window(self):
+        """Ask the server how large the selected text model's window is."""
+        provider = self.provider_combo.currentData()
+        model = self.text_model_combo.currentText().strip()
+        if not model:
+            self.ctx_status_label.setText(
+                "⚠ Pick a text model on the Provider tab first.")
+            return
+        if provider != 'ollama':
+            self.ctx_status_label.setText(
+                "⚠ Context detection works with Ollama only.")
+            return
+        self.ctx_status_label.setText("Asking the server...")
+        self.detect_ctx_btn.setEnabled(False)
+        try:
+            client, _, _ = create_ai_client(
+                provider=provider, text_model=model,
+                api_key=self.api_key_input.text().strip() or None,
+                base_url=self.base_url_input.text().strip() or None)
+        except Exception as e:
+            self.detect_ctx_btn.setEnabled(True)
+            self.ctx_status_label.setText(f"⚠ {e}")
+            return
+        thread = ContextLengthThread(client, model, self)
+        thread.resolved.connect(self._on_context_detected)
+        thread.finished.connect(thread.deleteLater)
+        self._ctx_thread = thread
+        thread.start()
+
+    def _on_context_detected(self, model: str, tokens):
+        self.detect_ctx_btn.setEnabled(True)
+        if not tokens:
+            self.ctx_status_label.setText(
+                "⚠ The server reported no context length — keep the manual value.")
+            return
+        self.context_tokens_input.setText(str(tokens))
+        if self.auto_context.isChecked():
+            cap = int(self.current_settings.get('compression', {})
+                      .get('max_auto_tokens', 32768) or 32768)
+            used = min(int(tokens), cap)
+            if used < int(tokens):
+                self.ctx_status_label.setText(
+                    f"{model}: {tokens:,} tokens — using {used:,} "
+                    f"(auto cap {cap:,}; uncheck auto for the full window)")
+                return
+        self.ctx_status_label.setText(f"{model}: {tokens:,} tokens")
+
+    # ------------------------------------------------------------- speech tab --    def _speech_processor(self):
         """Processor built from the Speech tab fields (before saving).
 
         Raises RuntimeError with a user-facing message when it cannot be built,
@@ -1178,6 +1284,10 @@ class SettingsDialog(QDialog):
         if voices is not None and voices.isRunning():
             voices.terminate()
             voices.wait(500)
+        ctx = getattr(self, '_ctx_thread', None)
+        if ctx is not None and ctx.isRunning():
+            ctx.terminate()
+            ctx.wait(500)
         super().done(result)
 
 

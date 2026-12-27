@@ -45,7 +45,7 @@ from gui.settings_dialog import SettingsDialog
 from gui.version import VERSION, APP_NAME
 from gui.bubbles import ChatBubble
 from gui.speech import SpeechManager
-from gui.workers import AIWorkerThread, SimpleTaskThread
+from gui.workers import AIWorkerThread, SimpleTaskThread, ContextLengthThread
 from gui.session import (
     ConversationSession, list_sessions, load_session, sessions_dir,
 )
@@ -87,6 +87,8 @@ class DisenchantedChatWindow(QMainWindow):
         self.compressor: Optional[ContextCompressor] = None
         self.original_history_before_compression: List[Dict] = []
         self.compress_thread: Optional[SimpleTaskThread] = None
+        self.model_context: Optional[int] = None      # discovered window (tokens)
+        self.context_thread: Optional[ContextLengthThread] = None
 
         # HRR memory
         self.memory: Optional[HRRMemoryStore] = None
@@ -459,7 +461,7 @@ class DisenchantedChatWindow(QMainWindow):
             if comp.get('enabled', True):
                 self.compressor = ContextCompressor(
                     processor=self.ai_processor,
-                    max_tokens=int(comp.get('context_tokens', 8192) or 8192),
+                    max_tokens=self._context_tokens(),
                     threshold_pct=int(comp.get('threshold_pct', 70) or 70),
                     summary_prompt=comp.get('prompt') or DEFAULT_COMPRESSION_PROMPT,
                     keep_recent=int(comp.get('keep_recent', 6) or 6),
@@ -467,6 +469,9 @@ class DisenchantedChatWindow(QMainWindow):
                 )
             else:
                 self.compressor = None
+
+            # Ask Ollama for the model's real context window (async, once)
+            self._refresh_context_window()
 
             # Check if provider supports tool calling
             tool_calling_supported = hasattr(self.ai_client, 'chat_with_tools')
@@ -508,6 +513,65 @@ class DisenchantedChatWindow(QMainWindow):
         except Exception as e:
             print(f"Warning: HRR memory init failed: {e}")
             self.memory = None
+
+    # --------------------------------------------------------- context window --
+    def _context_tokens(self) -> int:
+        """Tokens the meter/compressor should plan for.
+
+        Discovered window first (when auto-detection is on, capped so we never
+        silently allocate a huge KV cache), then the manual value from
+        Settings → Tasks, then the library default.
+        """
+        comp = self.config.get_section('compression')
+        if comp.get('auto_context', True) and self.model_context:
+            cap = int(comp.get('max_auto_tokens', 32768) or 32768)
+            return min(int(self.model_context), cap)
+        return int(comp.get('context_tokens', 8192) or 8192)
+
+    def ollama_options(self) -> Dict:
+        """Ollama-only knobs forwarded to the library, empty for other providers."""
+        settings = self.config.load_settings()
+        if settings.get('provider') != 'ollama':
+            return {}
+        comp = self.config.get_section('compression')
+        opts = dict(self.config.get_section('ollama'))
+        # num_ctx: the window we plan for, so the server really allocates it
+        if comp.get('auto_context', True):
+            if self.model_context:
+                cap = int(comp.get('max_auto_tokens', 32768) or 32768)
+                opts['num_ctx'] = min(int(self.model_context), cap)
+        else:
+            if comp.get('context_tokens'):
+                opts['num_ctx'] = int(comp['context_tokens'])
+        return {k: v for k, v in opts.items() if v not in (None, '')}
+
+    def _refresh_context_window(self):
+        """Discover the model's context window in the background."""
+        comp = self.config.get_section('compression')
+        if not comp.get('auto_context', True):
+            self.model_context = None
+            return
+        if not self.ai_client or self.current_provider != 'ollama' or not self.current_model:
+            self.model_context = None
+            return
+        if not hasattr(self.ai_client, 'context_length'):
+            self.model_context = None
+            return
+        if self.context_thread and self.context_thread.isRunning():
+            return
+        self.context_thread = ContextLengthThread(
+            self.ai_client, self.current_model, self)
+        self.context_thread.resolved.connect(self.on_context_resolved)
+        self.context_thread.start()
+
+    def on_context_resolved(self, model: str, tokens):
+        """Apply the discovered window to the compressor and the meter."""
+        if model != self.current_model:
+            return   # a newer model was selected in the meantime
+        self.model_context = int(tokens) if tokens else None
+        if self.compressor is not None:
+            self.compressor.max_tokens = self._context_tokens()
+        self.update_context_meter()
 
     # ---------------------------------------------------------------- speech --
     def init_speech(self):
@@ -595,7 +659,8 @@ class DisenchantedChatWindow(QMainWindow):
                 'compress', prompt, settings, compress_model)
         else:
             self.compress_thread = SimpleTaskThread(
-                'compress', processor, prompt, temperature)
+                'compress', processor, prompt, temperature,
+                options=self.ollama_options())
         self.compress_thread.finished.connect(self.on_compressed)
         self.compress_thread.error.connect(self.on_compress_error)
         self.compress_thread.start()
@@ -612,9 +677,11 @@ class DisenchantedChatWindow(QMainWindow):
             _, processor, _ = create_ai_client(
                 provider=provider, text_model=model,
                 api_key=api_key, base_url=base_url)
-            return SimpleTaskThread(task, processor, prompt)
+            return SimpleTaskThread(task, processor, prompt,
+                                    options=self.ollama_options())
         except Exception:
-            return SimpleTaskThread(task, self.ai_processor, prompt)
+            return SimpleTaskThread(task, self.ai_processor, prompt,
+                                    options=self.ollama_options())
 
     def on_compressed(self, task: str, summary: str):
         """Apply compression result to session history."""
@@ -926,7 +993,8 @@ class DisenchantedChatWindow(QMainWindow):
             model=self.current_model,
             provider=self.current_provider,
             tool_registry=registry,
-            web_search_enabled=self.web_search_enabled
+            web_search_enabled=self.web_search_enabled,
+            options=self.ollama_options()
         )
         self.worker_thread.finished.connect(self.on_ai_response)
         self.worker_thread.error.connect(self.on_ai_error)
@@ -1048,7 +1116,8 @@ class DisenchantedChatWindow(QMainWindow):
             self.task_thread = self._make_task_thread_with_model(
                 'title', prompt, settings, title_model)
         else:
-            self.task_thread = SimpleTaskThread('title', self.ai_processor, prompt)
+            self.task_thread = SimpleTaskThread('title', self.ai_processor, prompt,
+                                                options=self.ollama_options())
         self.task_thread.finished.connect(self.on_title_generated)
         self.task_thread.start()
 
